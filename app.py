@@ -22,7 +22,8 @@ st.set_page_config(page_title="Mobile App Early Warning & Competitor Intelligenc
 # ----------------------------------------------------------------------------
 # Constants
 # ----------------------------------------------------------------------------
-GEMINI_MODEL = "gemini-3.8-flash"  # change here if Google renames the model again
+# Models are tried in order; if one is overloaded (503) the next one is used.
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite"]
 
 CRITICAL_TERMS = [
     "crash", "crashes", "crashing", "freeze", "frozen", "bug", "error",
@@ -194,10 +195,11 @@ def build_models(data: pd.DataFrame):
 def make_gemini_report(summary: str, api_key: str) -> str:
     if not api_key:
         return "Please provide a Gemini API key first."
-    try:
-        from google import genai
-        client = genai.Client(api_key=api_key)
-        prompt = f"""
+
+    import time
+    from google import genai
+
+    prompt = f"""
 You are a senior mobile product intelligence analyst. Write a concise executive report
 based only on the supplied measured data. Do not invent causes or facts. Clearly distinguish
 observed evidence from hypotheses. Include: executive summary, primary-app position,
@@ -208,10 +210,32 @@ not manually verified technical incidents.
 DATA:
 {summary}
 """
-        response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-        return response.text or "Gemini returned an empty report."
-    except Exception as e:
-        return f"Gemini report generation failed: {e}"
+    client = genai.Client(api_key=api_key)
+    last_error = None
+
+    for model_name in GEMINI_MODELS:
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(model=model_name, contents=prompt)
+                if response.text:
+                    return response.text
+                last_error = "Gemini returned an empty report."
+                break
+            except Exception as e:
+                last_error = e
+                msg = str(e)
+                temporary = any(c in msg for c in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
+                not_found = "404" in msg or "NOT_FOUND" in msg
+                if not_found:
+                    break  # try the next model
+                if temporary and attempt < 2:
+                    time.sleep(3 * (2 ** attempt))  # 3s, 6s
+                    continue
+                if temporary:
+                    break  # try the next model
+                return f"Gemini report generation failed: {e}"
+
+    return f"Gemini report generation failed on all models. Last error: {last_error}"
 
 
 # ----------------------------------------------------------------------------
